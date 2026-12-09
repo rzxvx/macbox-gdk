@@ -628,11 +628,15 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
-    // And pairing tried before half-local reads (`MACBOX_PAIRED_FIRST=1`).
-    let key = if paired_first(options) {
+    // And pairing tried before half-local reads (`MACBOX_PAIRED_FIRST`).
+    let mode = paired_first(options);
+    let key = if mode != PairedFirst::Off {
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"paired first");
+        if mode == PairedFirst::Tiles {
+            h.update(b" tiles");
+        }
         *h.finalize().as_bytes()
     } else {
         key
@@ -730,18 +734,55 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
     }
 }
 
-/// `MACBOX_PAIRED_FIRST=1` (off by default), with paired waves and
+/// Which programs pairing is tried first for (`MACBOX_PAIRED_FIRST`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PairedFirst {
+    Off,
+    /// Compute programs whose thread group has more than one row.
+    Tiles,
+    All,
+}
+
+/// `MACBOX_PAIRED_FIRST` (off by default), with paired waves and
 /// half-local reads both on: a program is first translated without
 /// half-local reads, so pairing runs the console's 64 lanes in one host
 /// wave exactly, where half-local reads answer each 32-lane half from its
-/// own lanes (bands of 4 rows in an 8x8 tile); the approximation is the
-/// fallback for what pairing refuses. Pairing costs GPU time: measured on
-/// a 24 GB M5 Pro, a frame's GPU time rose from about 30 ms to 49 ms.
-fn paired_first(options: gdk_shader::emit::Options) -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    options.paired_waves
-        && options.halves_local
-        && *ON.get_or_init(|| crate::switch::on("MACBOX_PAIRED_FIRST"))
+/// own lanes; the approximation is the fallback for what pairing refuses.
+/// In a 2D thread group the halves are rows (rows 0-3 and 4-7 of an 8x8
+/// tile), so the approximation shows as horizontal bands; `tiles` pairs
+/// only those programs, `1` every program. Pairing costs GPU time:
+/// measured on a 24 GB M5 Pro, `1` took a frame's GPU time from about
+/// 30 ms to 49 ms.
+fn paired_first(options: gdk_shader::emit::Options) -> PairedFirst {
+    static MODE: OnceLock<PairedFirst> = OnceLock::new();
+    if !options.paired_waves || !options.halves_local {
+        return PairedFirst::Off;
+    }
+    *MODE.get_or_init(|| match std::env::var("MACBOX_PAIRED_FIRST").as_deref() {
+        Ok("tiles") => PairedFirst::Tiles,
+        Ok(v) if crate::switch::value_is_on(Some(std::ffi::OsStr::new(v))) => PairedFirst::All,
+        _ => PairedFirst::Off,
+    })
+}
+
+/// Whether `container` holds a compute program run as 64 lanes whose thread
+/// group has more than one row.
+fn tiled_wave64(container: &[u8]) -> bool {
+    use gdk_shader::native::StageIo;
+    let Ok(c) = gdk_shader::Container::parse(container) else {
+        return false;
+    };
+    let Some(part) = c
+        .part(gdk_shader::FourCC::DXIL)
+        .or(c.part(gdk_shader::FourCC::ACCC))
+    else {
+        return false;
+    };
+    gdk_shader::native_programs(part.data).is_ok_and(|programs| {
+        programs
+            .iter()
+            .any(|p| p.wave64 && matches!(&p.io, StageIo::Cs(io) if io.threads[1] > 1))
+    })
 }
 
 /// The translation of a console shader container, from the cache when
@@ -765,7 +806,8 @@ pub(crate) fn host_shader_with(
     options.halves_whole_wave_no_lds =
         options.halves_whole_wave && !crate::mac_switches::whole_wave_lds_for(container);
     let translate = |c: &[u8]| {
-        if paired_first(options) {
+        let mode = paired_first(options);
+        if mode == PairedFirst::All || mode == PairedFirst::Tiles && tiled_wave64(c) {
             let exact = gdk_shader::emit::Options {
                 halves_local: false,
                 ..options
